@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
@@ -7,6 +9,30 @@ plugins {
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.google.gms.google.services)
 }
+
+val secretsProps = Properties().apply {
+    val file = rootProject.file("secrets.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+fun escapeBuildConfig(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+val geminiApiKey = (secretsProps.getProperty("GEMINI_API_KEY")
+    ?: localProps.getProperty("GEMINI_API_KEY")
+    ?: project.findProperty("GEMINI_API_KEY")?.toString()
+    ?: "").trim()
+val geminiModel = (secretsProps.getProperty("GEMINI_MODEL")
+    ?: localProps.getProperty("GEMINI_MODEL")
+    ?: project.findProperty("GEMINI_MODEL")?.toString()
+    ?: "gemini-3.8-flash").trim().ifEmpty { "gemini-3.8-flash" }
 
 android {
     namespace = "com.raihan.anicata"
@@ -23,6 +49,16 @@ android {
         vectorDrawables {
             useSupportLibrary = true
         }
+        buildConfigField(
+            type = "String",
+            name = "GEMINI_API_KEY",
+            value = "\"${escapeBuildConfig(geminiApiKey)}\""
+        )
+        buildConfigField(
+            type = "String",
+            name = "GEMINI_MODEL",
+            value = "\"${escapeBuildConfig(geminiModel)}\""
+        )
     }
 
     buildTypes {

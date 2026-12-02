@@ -23,6 +23,9 @@ import com.raihan.anicata.data.datasource.anime.SeasonYearApiDataSource
 import com.raihan.anicata.data.datasource.anime.SeasonYearDataSource
 import com.raihan.anicata.data.datasource.anime.TopAnimeApiDataSource
 import com.raihan.anicata.data.datasource.anime.TopAnimeDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaGeminiDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaTenraiToolExecutor
 import com.raihan.anicata.data.datasource.local.RecentlyViewedDataSource
 import com.raihan.anicata.data.datasource.local.RecentlyViewedDataSourceImpl
 import com.raihan.anicata.data.datasource.manga.MangaCharactersApiDataSource
@@ -67,6 +70,8 @@ import com.raihan.anicata.data.repository.anime.AnimeStaffRepository
 import com.raihan.anicata.data.repository.anime.AnimeStaffRepositoryImpl
 import com.raihan.anicata.data.repository.anime.AnimeTopRepository
 import com.raihan.anicata.data.repository.anime.AnimeTopRepositoryImpl
+import com.raihan.anicata.data.repository.hoshina.HoshinaRepository
+import com.raihan.anicata.data.repository.hoshina.HoshinaRepositoryImpl
 import com.raihan.anicata.data.repository.manga.MangaCharacterRepository
 import com.raihan.anicata.data.repository.manga.MangaCharacterRepositoryImpl
 import com.raihan.anicata.data.repository.manga.MangaDetailRepository
@@ -96,12 +101,14 @@ import com.raihan.anicata.data.source.firebase.FirebaseServiceImpl
 import com.raihan.anicata.data.source.local.AppDatabase
 import com.raihan.anicata.data.source.local.database.dao.RecentlyViewedDao
 import com.raihan.anicata.data.source.network.service.AniCataApiService
+import com.raihan.anicata.data.source.network.service.GeminiApiService
 import com.raihan.anicata.data.usecase.GetGenreListUseCase
 import com.raihan.anicata.data.usecase.GetMediaListUseCase
 import com.raihan.anicata.data.usecase.GetSeasonalUseCase
 import com.raihan.anicata.ui.alllists.AllListsViewModel
 import com.raihan.anicata.ui.archive.anime.ArchiveAnimeViewModel
 import com.raihan.anicata.ui.archive.manga.ArchiveMangaViewModel
+import com.raihan.anicata.ui.chatbot.ChatbotViewModel
 import com.raihan.anicata.ui.detail.anime.DetailAnimeViewModel
 import com.raihan.anicata.ui.detail.manga.DetailMangaViewModel
 import com.raihan.anicata.ui.home.HomeViewModel
@@ -122,6 +129,7 @@ object AppModules {
     private val networkModule =
         module{
             single<AniCataApiService> { AniCataApiService.invoke() }
+            single<GeminiApiService> { GeminiApiService.invoke() }
         }
 
     private val firebaseModule = module {
@@ -166,6 +174,14 @@ object AppModules {
             single<BookmarkMangaDataSource> { BookmarkMangaDataSourceImpl(get()) }
             single<FavoriteMangaDataSource> { FavoriteMangaDataSourceImpl(get()) }
             single<RecentlyViewedDataSource> { RecentlyViewedDataSourceImpl(get()) }
+            single { HoshinaTenraiToolExecutor(get()) }
+            single<HoshinaDataSource> {
+                HoshinaGeminiDataSource(
+                    geminiApiService = get(),
+                    toolExecutor = get(),
+                    gson = get()
+                )
+            }
         }
 
     private val repository =
@@ -192,6 +208,7 @@ object AppModules {
             single<BookmarkMangaRepository> { BookmarkMangaRepositoryImpl(get()) }
             single<FavoriteMangaRepository> { FavoriteMangaRepositoryImpl(get()) }
             single<RecentlyViewedRepository> { RecentlyViewedRepositoryImpl(get()) }
+            single<HoshinaRepository> { HoshinaRepositoryImpl(get()) }
         }
 
     private val useCase =
@@ -215,6 +232,7 @@ object AppModules {
             viewModelOf(::HomeViewModel)
             viewModelOf(::ArchiveAnimeViewModel)
             viewModelOf(::ArchiveMangaViewModel)
+            viewModelOf(::ChatbotViewModel)
         }
 
     val modules =

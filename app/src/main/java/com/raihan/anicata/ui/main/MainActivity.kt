@@ -174,6 +174,9 @@ class MainActivity : ComponentActivity() {
                         ChatbotScreen(
                             onNavigateBack = {
                                 navController.popBackStack()
+                            },
+                            onAnimeClick = { animeId ->
+                                navController.navigate(Screen.Detail.createRoute(animeId))
                             }
                         )
                     }
