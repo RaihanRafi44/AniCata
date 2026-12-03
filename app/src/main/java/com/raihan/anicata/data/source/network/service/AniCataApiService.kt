@@ -134,6 +134,48 @@ interface AniCataApiService {
         @Query("sort") sort: String?
     ): SearchMangaResponse
 
+    @GET("anime")
+    suspend fun searchAnimeForHoshina(
+        @Query("q") q: String? = null,
+        @Query("genres") genres: String? = null,
+        @Query("limit") limit: Int = 5,
+        @Query("sfw") sfw: Boolean = true,
+        @Query("order_by") orderBy: String? = null,
+        @Query("sort") sort: String? = null,
+        @Query("page") page: Int? = null
+    ): SearchAnimeResponse
+
+    @GET("seasons/now")
+    suspend fun getSeasonNowForHoshina(
+        @Query("limit") limit: Int = 5,
+        @Query("sfw") sfw: Boolean = true
+    ): SeasonNowResponse
+
+    @GET("top/anime")
+    suspend fun getTopAnimeForHoshina(
+        @Query("filter") filter: String? = null,
+        @Query("limit") limit: Int = 5,
+        @Query("sfw") sfw: Boolean = true
+    ): TopAnimeResponse
+
+    @GET("manga")
+    suspend fun searchMangaForHoshina(
+        @Query("q") q: String? = null,
+        @Query("genres") genres: String? = null,
+        @Query("limit") limit: Int = 5,
+        @Query("sfw") sfw: Boolean = true,
+        @Query("order_by") orderBy: String? = null,
+        @Query("sort") sort: String? = null,
+        @Query("page") page: Int? = null
+    ): SearchMangaResponse
+
+    @GET("top/manga")
+    suspend fun getTopMangaForHoshina(
+        @Query("filter") filter: String? = null,
+        @Query("limit") limit: Int = 5,
+        @Query("sfw") sfw: Boolean = true
+    ): TopMangaResponse
+
     companion object {
         @JvmStatic
         operator fun invoke(): AniCataApiService {
