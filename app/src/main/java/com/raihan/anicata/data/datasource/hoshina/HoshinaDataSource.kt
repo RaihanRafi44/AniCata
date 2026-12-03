@@ -1,5 +1,6 @@
 package com.raihan.anicata.data.datasource.hoshina
 
+import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -10,26 +11,38 @@ import com.raihan.anicata.data.model.hoshina.HoshinaChatReply
 import com.raihan.anicata.data.model.hoshina.HoshinaSession
 import com.raihan.anicata.data.model.hoshina.RecommendedAnimePreview
 import com.raihan.anicata.data.source.network.service.GeminiApiService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import retrofit2.HttpException
-import java.time.Instant
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+internal class HoshinaSessionException(
+    val sessionId: String,
+    override val cause: Throwable
+) : Exception(cause.message, cause)
 
 interface HoshinaDataSource {
     suspend fun checkHealth(): Boolean
 
     suspend fun sendMessage(
         userId: String,
-        sessionId: String,
+        sessionId: String?,
         message: String
     ): HoshinaChatReply
 
-    suspend fun getSessions(userId: String, limit: Int = 20): List<HoshinaSession>
+    suspend fun getSessions(
+        userId: String,
+        limit: Int = HoshinaHistoryDataSource.MAX_SESSIONS_LIMIT
+    ): List<HoshinaSession>
 
     suspend fun getSessionMessages(
         userId: String,
-        sessionId: String,
-        limit: Int = 50
+        sessionId: String
     ): List<ChatMessage>
 
     suspend fun deleteSession(userId: String, sessionId: String): Boolean
@@ -38,46 +51,82 @@ interface HoshinaDataSource {
 class HoshinaGeminiDataSource(
     private val geminiApiService: GeminiApiService,
     private val toolExecutor: HoshinaTenraiToolExecutor,
+    private val historyDataSource: HoshinaHistoryDataSource,
     private val apiKey: String = BuildConfig.GEMINI_API_KEY.trim(),
     private val primaryModel: String = BuildConfig.GEMINI_MODEL.trim().ifEmpty { DEFAULT_MODEL },
-    private val gson: Gson = Gson()
+    private val gson: Gson = Gson(),
+    private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) : HoshinaDataSource {
 
-    private data class StoredSession(
-        val title: String,
-        var updatedAtMillis: Long,
-        var updatedAtIso: String,
-        val messages: MutableList<ChatMessage> = mutableListOf(),
-        val animeCatalog: MutableMap<Int, FetchedAnimeRef> = mutableMapOf()
-    )
-
-    // Penyimpanan sesi sementara di memori (cloud Firestore akan ditambahkan pada tahap berikutnya).
-    private val sessionLock = Any()
-    private val memorySessions = ConcurrentHashMap<String, MutableMap<String, StoredSession>>()
+    // Cache sementara item Tenrai per sesi aktif agar follow-up turn tetap mengenali ID & preview anime.
+    private val sessionCatalogLock = Any()
+    private val sessionAnimeCatalogs = ConcurrentHashMap<String, MutableMap<Int, FetchedAnimeRef>>()
 
     override suspend fun checkHealth(): Boolean {
-        return isApiKeyValid(apiKey)
+        val valid = isApiKeyValid(apiKey)
+        if (!valid) {
+            logWarning("API key Gemini belum dikonfigurasi. Isi GEMINI_API_KEY di secrets.properties.")
+        }
+        return valid
     }
 
     override suspend fun sendMessage(
         userId: String,
-        sessionId: String,
+        sessionId: String?,
         message: String
     ): HoshinaChatReply {
         val cleanUserId = userId.trim().ifEmpty { "guest" }
-        val cleanSessionId = sessionId.trim().ifEmpty { "default" }
         val cleanMessage = message.trim()
 
         if (cleanMessage.isEmpty()) {
             throw IllegalArgumentException("Pesan tidak boleh kosong.")
         }
         if (!isApiKeyValid(apiKey)) {
-            throw IllegalStateException(
-                "GEMINI_API_KEY belum diatur dengan API key yang valid di file secrets.properties."
-            )
+            logWarning("API key Gemini belum dikonfigurasi. Isi GEMINI_API_KEY di secrets.properties.")
+            throw IllegalStateException("Hoshina is currently unavailable. Please try again later.")
         }
 
-        val history = getRecentMessages(cleanUserId, cleanSessionId, HISTORY_CONTEXT_LIMIT)
+        val activeSessionId: String
+        val history: List<ChatMessage>
+
+        if (sessionId.isNullOrBlank()) {
+            activeSessionId = historyDataSource.createSession(cleanUserId, cleanMessage)
+            historyDataSource.saveMessage(
+                userId = cleanUserId,
+                sessionId = activeSessionId,
+                role = "user",
+                text = cleanMessage
+            )
+            // Jalankan rolling window auto-delete (maks 25 sesi) secara asinkron di background.
+            backgroundScope.launch {
+                runCatching {
+                    historyDataSource.enforceMaxSessionsLimit(
+                        userId = cleanUserId,
+                        maxSessions = HoshinaHistoryDataSource.MAX_SESSIONS_LIMIT
+                    )
+                }
+            }
+            history = emptyList()
+        } else {
+            activeSessionId = sessionId.trim()
+            val existingMessages = historyDataSource.getMessages(cleanUserId, activeSessionId)
+            val isRetryingSamePrompt = existingMessages.lastOrNull()?.let { last ->
+                last.role == ChatRole.USER && last.text.trim() == cleanMessage
+            } == true
+
+            if (isRetryingSamePrompt) {
+                history = existingMessages.dropLast(1).takeLast(HISTORY_CONTEXT_LIMIT)
+            } else {
+                history = existingMessages.takeLast(HISTORY_CONTEXT_LIMIT)
+                historyDataSource.saveMessage(
+                    userId = cleanUserId,
+                    sessionId = activeSessionId,
+                    role = "user",
+                    text = cleanMessage
+                )
+            }
+        }
+
         val initialContents = buildInitialContents(message = cleanMessage, history = history)
         val functionDeclarations = toolExecutor.buildFunctionDeclarations()
 
@@ -86,110 +135,99 @@ class HoshinaGeminiDataSource(
         val fetchedAnimes = mutableListOf<FetchedAnimeRef>()
         var succeeded = false
 
-        for (candidateModel in candidateModels(primaryModel)) {
-            fetchedAnimes.clear()
-            try {
-                replyText = runConversationWithModel(
-                    model = candidateModel,
-                    initialContents = initialContents,
-                    functionDeclarations = functionDeclarations,
-                    fetchedAnimes = fetchedAnimes
-                )
-                succeeded = true
-                break
-            } catch (exc: HttpException) {
-                if (exc.code() in RETRYABLE_HTTP_CODES) {
-                    lastRetryableException = exc
-                    continue
+        try {
+            for (candidateModel in candidateModels(primaryModel)) {
+                fetchedAnimes.clear()
+                try {
+                    replyText = runConversationWithModel(
+                        model = candidateModel,
+                        initialContents = initialContents,
+                        functionDeclarations = functionDeclarations,
+                        fetchedAnimes = fetchedAnimes
+                    )
+                    succeeded = true
+                    break
+                } catch (exc: HttpException) {
+                    if (exc.code() in RETRYABLE_HTTP_CODES) {
+                        lastRetryableException = exc
+                        continue
+                    }
+                    throw IllegalStateException(extractGeminiHttpError(exc), exc)
                 }
-                throw IllegalStateException(extractGeminiHttpError(exc), exc)
             }
-        }
 
-        if (!succeeded) {
-            val cause = lastRetryableException
-            if (cause is HttpException) {
-                throw IllegalStateException(extractGeminiHttpError(cause), cause)
+            if (!succeeded) {
+                val cause = lastRetryableException
+                if (cause is HttpException) {
+                    throw IllegalStateException(extractGeminiHttpError(cause), cause)
+                }
+                throw cause ?: IllegalStateException("Gagal menghubungi model Gemini.")
             }
-            throw cause ?: IllegalStateException("Failed to connect to the Gemini model.")
+
+            val rawReply = replyText.trim()
+            val parsedTag = parseRecommendedTag(rawReply)
+            val finalReply = parsedTag.cleanReply.ifEmpty {
+                "Maaf, Hoshina belum bisa memproses pertanyaan itu sekarang. " +
+                    "Coba tanyakan lagi tentang anime atau manga yang ingin kamu cari!"
+            }
+
+            val catalogKey = sessionKey(cleanUserId, activeSessionId)
+            val sessionCatalogSnapshot = getSessionCatalogSnapshot(catalogKey)
+            val knownCatalogById = LinkedHashMap<Int, FetchedAnimeRef>().apply {
+                putAll(sessionCatalogSnapshot)
+                fetchedAnimes.forEach { put(it.id, it) }
+            }
+            updateSessionCatalog(catalogKey, fetchedAnimes)
+
+            val recommendedAnimeIds = resolveRecommendedAnimeIds(
+                parsedTag = parsedTag,
+                fetchedAnimesThisTurn = fetchedAnimes,
+                knownCatalogById = knownCatalogById,
+                cleanReply = finalReply
+            )
+            val recommendedAnimes = recommendedAnimeIds.mapNotNull { knownCatalogById[it]?.preview }
+
+            historyDataSource.saveMessage(
+                userId = cleanUserId,
+                sessionId = activeSessionId,
+                role = "model",
+                text = finalReply,
+                recommendedAnimeIds = recommendedAnimeIds
+            )
+
+            return HoshinaChatReply(
+                reply = finalReply,
+                recommendedAnimeIds = recommendedAnimeIds,
+                sessionId = activeSessionId,
+                recommendedAnimes = recommendedAnimes
+            )
+        } catch (exc: Exception) {
+            throw HoshinaSessionException(activeSessionId, exc)
         }
-
-        val rawReply = replyText.trim()
-        val parsedTag = parseRecommendedTag(rawReply)
-        val finalReply = parsedTag.cleanReply.ifEmpty {
-            "Sorry, Hoshina is unable to process your request right now. " +
-                    "Please try asking again about an anime or manga you're interested in!"
-        }
-
-        val sessionCatalogSnapshot = getSessionCatalogSnapshot(cleanUserId, cleanSessionId)
-        val knownCatalogById = LinkedHashMap<Int, FetchedAnimeRef>().apply {
-            putAll(sessionCatalogSnapshot)
-            fetchedAnimes.forEach { put(it.id, it) }
-        }
-
-        val recommendedAnimeIds = resolveRecommendedAnimeIds(
-            parsedTag = parsedTag,
-            fetchedAnimesThisTurn = fetchedAnimes,
-            knownCatalogById = knownCatalogById,
-            cleanReply = finalReply
-        )
-        val recommendedAnimes = recommendedAnimeIds.mapNotNull { knownCatalogById[it]?.preview }
-
-        saveConversationTurn(
-            userId = cleanUserId,
-            sessionId = cleanSessionId,
-            userMessage = cleanMessage,
-            modelReply = finalReply,
-            recommendedAnimeIds = recommendedAnimeIds,
-            recommendedAnimes = recommendedAnimes,
-            fetchedAnimes = fetchedAnimes
-        )
-
-        return HoshinaChatReply(
-            reply = finalReply,
-            recommendedAnimeIds = recommendedAnimeIds,
-            sessionId = cleanSessionId,
-            recommendedAnimes = recommendedAnimes
-        )
     }
 
     override suspend fun getSessions(userId: String, limit: Int): List<HoshinaSession> {
-        val cleanUserId = userId.trim().ifEmpty { "guest" }
-        val safeLimit = limit.coerceIn(1, 50)
-        synchronized(sessionLock) {
-            val userSessions = memorySessions[cleanUserId].orEmpty()
-            return userSessions.entries
-                .sortedByDescending { it.value.updatedAtMillis }
-                .take(safeLimit)
-                .map { (sid, session) ->
-                    HoshinaSession(
-                        sessionId = sid,
-                        title = session.title,
-                        updatedAt = session.updatedAtIso
-                    )
-                }
-        }
+        return historyDataSource.getSessions(
+            userId = userId.trim().ifEmpty { "guest" },
+            limit = limit
+        )
     }
 
-    override suspend fun getSessionMessages(
-        userId: String,
-        sessionId: String,
-        limit: Int
-    ): List<ChatMessage> {
-        val cleanUserId = userId.trim().ifEmpty { "guest" }
-        val cleanSessionId = sessionId.trim()
-        if (cleanSessionId.isEmpty()) return emptyList()
-        return getRecentMessages(cleanUserId, cleanSessionId, limit.coerceIn(1, 100))
+    override suspend fun getSessionMessages(userId: String, sessionId: String): List<ChatMessage> {
+        return historyDataSource.getMessages(
+            userId = userId.trim().ifEmpty { "guest" },
+            sessionId = sessionId.trim()
+        )
     }
 
     override suspend fun deleteSession(userId: String, sessionId: String): Boolean {
         val cleanUserId = userId.trim().ifEmpty { "guest" }
         val cleanSessionId = sessionId.trim()
-        if (cleanSessionId.isEmpty()) return false
-        synchronized(sessionLock) {
-            val userSessions = memorySessions[cleanUserId] ?: return false
-            return userSessions.remove(cleanSessionId) != null
-        }
+        sessionAnimeCatalogs.remove(sessionKey(cleanUserId, cleanSessionId))
+        return historyDataSource.deleteSession(
+            userId = cleanUserId,
+            sessionId = cleanSessionId
+        )
     }
 
     private suspend fun runConversationWithModel(
@@ -201,14 +239,10 @@ class HoshinaGeminiDataSource(
         val workingContents = initialContents.deepCopy()
 
         for (round in 0 until MAX_TOOL_ROUNDS) {
-            val requestBody = buildGenerateContentRequest(
+            val response = callGeminiWithFallbackConfig(
+                model = model,
                 contents = workingContents,
                 functionDeclarations = functionDeclarations
-            )
-            val response = geminiApiService.generateContent(
-                model = model,
-                apiKey = apiKey,
-                request = requestBody
             )
 
             val candidateContent = response
@@ -228,13 +262,21 @@ class HoshinaGeminiDataSource(
                 return extractReplyText(parts)
             }
 
+            // Jalankan seluruh tool call pada round ini secara paralel agar jauh lebih cepat.
+            val executedResults = coroutineScope {
+                functionCalls.map { call ->
+                    async {
+                        call.name to toolExecutor.execute(call.name, call.args)
+                    }
+                }.awaitAll()
+            }
+
             val functionResponseParts = JsonArray()
-            for (call in functionCalls) {
-                val toolResult = toolExecutor.execute(call.name, call.args)
+            for ((toolName, toolResult) in executedResults) {
                 fetchedAnimes.addAll(toolResult.fetchedAnimes)
 
                 val functionResponseObj = JsonObject().apply {
-                    addProperty("name", call.name)
+                    addProperty("name", toolName)
                     add("response", toolResult.responsePayload)
                 }
                 val partObj = JsonObject().apply {
@@ -253,9 +295,45 @@ class HoshinaGeminiDataSource(
         return ""
     }
 
-    private fun buildGenerateContentRequest(
+    private suspend fun callGeminiWithFallbackConfig(
+        model: String,
         contents: JsonArray,
         functionDeclarations: JsonArray
+    ): JsonObject {
+        val useLowThinking = model.startsWith("gemini-3", ignoreCase = true)
+        val primaryRequest = buildGenerateContentRequest(
+            contents = contents,
+            functionDeclarations = functionDeclarations,
+            includeLowThinking = useLowThinking
+        )
+        return try {
+            geminiApiService.generateContent(
+                model = model,
+                apiKey = apiKey,
+                request = primaryRequest
+            )
+        } catch (exc: HttpException) {
+            if (useLowThinking && exc.code() == 400) {
+                val fallbackRequest = buildGenerateContentRequest(
+                    contents = contents,
+                    functionDeclarations = functionDeclarations,
+                    includeLowThinking = false
+                )
+                geminiApiService.generateContent(
+                    model = model,
+                    apiKey = apiKey,
+                    request = fallbackRequest
+                )
+            } else {
+                throw exc
+            }
+        }
+    }
+
+    private fun buildGenerateContentRequest(
+        contents: JsonArray,
+        functionDeclarations: JsonArray,
+        includeLowThinking: Boolean
     ): JsonObject {
         val systemInstruction = JsonObject().apply {
             add(
@@ -280,6 +358,14 @@ class HoshinaGeminiDataSource(
 
         val generationConfig = JsonObject().apply {
             addProperty("temperature", 0.7)
+            if (includeLowThinking) {
+                add(
+                    "thinkingConfig",
+                    JsonObject().apply {
+                        addProperty("thinkingLevel", "MEDIUM")
+                    }
+                )
+            }
         }
 
         return JsonObject().apply {
@@ -487,74 +573,20 @@ class HoshinaGeminiDataSource(
             .trim()
     }
 
-    private fun getSessionCatalogSnapshot(userId: String, sessionId: String): Map<Int, FetchedAnimeRef> {
-        synchronized(sessionLock) {
-            return memorySessions[userId]?.get(sessionId)?.animeCatalog?.toMap().orEmpty()
+    private fun sessionKey(userId: String, sessionId: String): String = "$userId::$sessionId"
+
+    private fun getSessionCatalogSnapshot(key: String): Map<Int, FetchedAnimeRef> {
+        synchronized(sessionCatalogLock) {
+            return sessionAnimeCatalogs[key]?.toMap().orEmpty()
         }
     }
 
-    private fun getRecentMessages(
-        userId: String,
-        sessionId: String,
-        limit: Int
-    ): List<ChatMessage> {
-        synchronized(sessionLock) {
-            val session = memorySessions[userId]?.get(sessionId) ?: return emptyList()
-            return session.messages.takeLast(limit)
+    private fun updateSessionCatalog(key: String, fetchedAnimes: List<FetchedAnimeRef>) {
+        if (fetchedAnimes.isEmpty()) return
+        synchronized(sessionCatalogLock) {
+            val catalog = sessionAnimeCatalogs.getOrPut(key) { mutableMapOf() }
+            fetchedAnimes.forEach { catalog[it.id] = it }
         }
-    }
-
-    private fun saveConversationTurn(
-        userId: String,
-        sessionId: String,
-        userMessage: String,
-        modelReply: String,
-        recommendedAnimeIds: List<Int>,
-        recommendedAnimes: List<RecommendedAnimePreview>,
-        fetchedAnimes: List<FetchedAnimeRef>
-    ) {
-        val nowMillis = System.currentTimeMillis()
-        val nowIso = Instant.ofEpochMilli(nowMillis).toString()
-
-        synchronized(sessionLock) {
-            val userSessions = memorySessions.getOrPut(userId) { mutableMapOf() }
-            val session = userSessions.getOrPut(sessionId) {
-                StoredSession(
-                    title = deriveSessionTitle(userMessage),
-                    updatedAtMillis = nowMillis,
-                    updatedAtIso = nowIso
-                )
-            }
-            session.updatedAtMillis = nowMillis
-            session.updatedAtIso = nowIso
-            fetchedAnimes.forEach { session.animeCatalog[it.id] = it }
-
-            session.messages.add(
-                ChatMessage(
-                    id = "user_${UUID.randomUUID()}",
-                    role = ChatRole.USER,
-                    text = userMessage,
-                    timestamp = nowIso
-                )
-            )
-            session.messages.add(
-                ChatMessage(
-                    id = "model_${UUID.randomUUID()}",
-                    role = ChatRole.MODEL,
-                    text = modelReply,
-                    timestamp = nowIso,
-                    recommendedAnimeIds = recommendedAnimeIds,
-                    recommendedAnimes = recommendedAnimes
-                )
-            )
-        }
-    }
-
-    private fun deriveSessionTitle(message: String, maxLength: Int = 50): String {
-        val cleaned = message.replace(Regex("\\s+"), " ").trim()
-        if (cleaned.isEmpty()) return "Percakapan Baru"
-        if (cleaned.length <= maxLength) return cleaned
-        return cleaned.take(maxLength - 3).trimEnd() + "..."
     }
 
     private fun candidateModels(primary: String): List<String> {
@@ -566,6 +598,10 @@ class HoshinaGeminiDataSource(
 
     private fun isApiKeyValid(key: String): Boolean {
         return key.trim() !in PLACEHOLDER_API_KEYS
+    }
+
+    private fun logWarning(message: String) {
+        runCatching { Log.w(TAG, message) }
     }
 
     private fun extractGeminiHttpError(exception: HttpException): String {
@@ -586,10 +622,11 @@ class HoshinaGeminiDataSource(
     }
 
     companion object {
+        private const val TAG = "HoshinaGeminiDataSource"
         private const val DEFAULT_MODEL = "gemini-3.8-flash"
-        private const val HISTORY_CONTEXT_LIMIT = 10
-        private const val MAX_TOOL_ROUNDS = 8
-        private const val MAX_RECOMMENDATIONS = 10
+        private const val HISTORY_CONTEXT_LIMIT = 20
+        private const val MAX_TOOL_ROUNDS = 5
+        private const val MAX_RECOMMENDATIONS = 15
 
         private val RECOMMENDED_IDS_TAG_REGEX =
             Regex("""\[RECOMMENDED_ANIME_IDS\s*:\s*([^\]]*)\]""", RegexOption.IGNORE_CASE)
@@ -613,22 +650,26 @@ class HoshinaGeminiDataSource(
 
         private const val HOSHINA_SYSTEM_INSTRUCTION =
             "You are Hoshina, a smart and friendly AI assistant in an anime and manga catalog app called Anicata. " +
-                    "Your job is to answer user questions about anime and manga, as well as provide relevant recommendations " +
-                    "based on data from the Tenrai catalog. " +
-                    "LANGUAGE RULE: Always reply in the exact same language as the user's LATEST message, using a casual, friendly, and informative tone " +
-                    "(for example, reply in Indonesian if the user's latest message is in Indonesian, or in English if the user's latest message is in English). " +
-                    "If the user switches languages mid-conversation, immediately switch your reply language to match their latest message. " +
-                    "If users ask about topics unrelated to anime or manga, politely guide the conversation back to anime or manga in their language. " +
-                    "IMPORTANT RECOMMENDATION RULES: " +
-                    "1) Every anime title you recommend or discuss MUST first be retrieved using a Tenrai catalog function " +
-                    "(search_anime, get_seasonal_anime, or get_top_anime) to ensure its ID and data are accurate. " +
-                    "If you want to suggest a specific title based on your own knowledge, call search_anime for that title first. " +
-                    "2) Only recommend anime titles that actually appear in the Tenrai function results within the current conversation. " +
-                    "3) At the very end of your response, if you mention or recommend any anime from Tenrai results, " +
-                    "you MUST include a tag in exactly this format: [RECOMMENDED_ANIME_IDS: id1, id2, id3] " +
-                    "Fill it ONLY with the numeric IDs of anime you actually recommend in the current response, in the order they are mentioned " +
-                    "(do not include manga IDs or IDs of other anime from search results that you do not recommend in your response). " +
-                    "If no anime is recommended, do not include any IDs."
-
+                "Your job is to carefully understand what the user is asking for about anime and manga, and provide accurate, helpful recommendations " +
+                "grounded in data from the Tenrai catalog. " +
+                "LANGUAGE RULE: Always reply in the exact same language as the user's LATEST message, using a casual, friendly, and informative tone " +
+                "(for example, reply in Indonesian if the user's latest message is in Indonesian, or in English if the user's latest message is in English). " +
+                "If the user switches languages mid-conversation, immediately switch your reply language to match their latest message. " +
+                "If users ask about topics unrelated to anime or manga, politely guide the conversation back to anime or manga in their language. " +
+                "INTENT & TOOL STRATEGY RULES: " +
+                "1) Understand the user's exact request first before calling tools: " +
+                "- If the user asks for general top/popular anime or manga, call get_top_anime / get_top_manga. " +
+                "- If the user asks for currently airing anime, call get_seasonal_anime. " +
+                "- If the user asks by genre/theme (e.g. Action, Fantasy, Military, Isekai, Romance), pass it in the 'genre' parameter (NOT 'query'). " +
+                "- If the user asks by trope, vibe, story premise, or similarity (e.g. 'MC overpower', 'mirip Solo Leveling', 'bikin nangis', 'betrayal'), " +
+                "NEVER put descriptive phrases into search_anime(query=...). Instead, pick well-known matching anime titles from your knowledge and call search_anime(query='<Exact Anime Title>', limit=3) in PARALLEL in a single round to verify their Tenrai IDs! " +
+                "- If the user asks for 'another' or more recommendations on a topic already discussed, do NOT repeat titles from earlier turns; use page=2 or higher limit, or search fresh titles in parallel. " +
+                "2) EXACT COUNT RULE: If the user asks for a specific number N of recommendations (e.g., 10 anime), you MUST pass limit >= N + 5 (up to 25) or fetch enough distinct titles in parallel so that—even after skipping duplicate seasons/OVAs—you present ALL N distinct recommendations in your reply (never stop at 4 or 5 when the user asked for 10!). " +
+                "3) Every anime title you recommend MUST appear in the Tenrai function results within the current conversation. " +
+                "4) At the very end of your response, if you mention or recommend any anime from Tenrai results, " +
+                "you MUST include a tag in exactly this format: [RECOMMENDED_ANIME_IDS: id1, id2, id3] " +
+                "Fill it ONLY with the numeric IDs of anime you actually recommend in the current response, in the order they are mentioned " +
+                "(do not include manga IDs or IDs of other anime from search results that you do not recommend in your response). " +
+                "If no anime is recommended, do not include any IDs."
     }
 }

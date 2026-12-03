@@ -1,6 +1,8 @@
 package com.raihan.anicata.data.repository.hoshina
 
 import com.raihan.anicata.data.datasource.hoshina.HoshinaDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaHistoryDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaSessionException
 import com.raihan.anicata.data.model.hoshina.ChatMessage
 import com.raihan.anicata.data.model.hoshina.HoshinaChatReply
 import com.raihan.anicata.data.model.hoshina.HoshinaSession
@@ -18,15 +20,18 @@ interface HoshinaRepository {
     fun checkHealth(): Flow<ResultWrapper<Boolean>>
     fun sendMessage(
         userId: String,
-        sessionId: String,
+        sessionId: String?,
         message: String
     ): Flow<ResultWrapper<HoshinaChatReply>>
 
-    fun getSessions(userId: String, limit: Int = 20): Flow<ResultWrapper<List<HoshinaSession>>>
+    fun getSessions(
+        userId: String,
+        limit: Int = HoshinaHistoryDataSource.MAX_SESSIONS_LIMIT
+    ): Flow<ResultWrapper<List<HoshinaSession>>>
+
     fun getSessionMessages(
         userId: String,
-        sessionId: String,
-        limit: Int = 50
+        sessionId: String
     ): Flow<ResultWrapper<List<ChatMessage>>>
 
     fun deleteSession(userId: String, sessionId: String): Flow<ResultWrapper<Boolean>>
@@ -44,16 +49,34 @@ class HoshinaRepositoryImpl(
 
     override fun sendMessage(
         userId: String,
-        sessionId: String,
+        sessionId: String?,
         message: String
     ): Flow<ResultWrapper<HoshinaChatReply>> {
-        return safeFlow {
-            dataSource.sendMessage(
+        return flow<ResultWrapper<HoshinaChatReply>> {
+            val reply = dataSource.sendMessage(
                 userId = userId,
                 sessionId = sessionId,
                 message = message
             )
-        }
+            emit(ResultWrapper.Success(reply))
+        }.onStart {
+            emit(ResultWrapper.Loading())
+        }.catch { throwable ->
+            if (throwable is HoshinaSessionException) {
+                emit(
+                    ResultWrapper.Error(
+                        exception = Exception(extractReadableError(throwable.cause)),
+                        data = HoshinaChatReply(
+                            reply = "",
+                            recommendedAnimeIds = emptyList(),
+                            sessionId = throwable.sessionId
+                        )
+                    )
+                )
+            } else {
+                emit(ResultWrapper.Error(exception = Exception(extractReadableError(throwable))))
+            }
+        }.flowOn(Dispatchers.IO)
     }
 
     override fun getSessions(userId: String, limit: Int): Flow<ResultWrapper<List<HoshinaSession>>> {
@@ -64,11 +87,10 @@ class HoshinaRepositoryImpl(
 
     override fun getSessionMessages(
         userId: String,
-        sessionId: String,
-        limit: Int
+        sessionId: String
     ): Flow<ResultWrapper<List<ChatMessage>>> {
         return safeFlow {
-            dataSource.getSessionMessages(userId = userId, sessionId = sessionId, limit = limit)
+            dataSource.getSessionMessages(userId = userId, sessionId = sessionId)
         }
     }
 

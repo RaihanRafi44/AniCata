@@ -24,7 +24,9 @@ import com.raihan.anicata.data.datasource.anime.SeasonYearDataSource
 import com.raihan.anicata.data.datasource.anime.TopAnimeApiDataSource
 import com.raihan.anicata.data.datasource.anime.TopAnimeDataSource
 import com.raihan.anicata.data.datasource.hoshina.HoshinaDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaFirestoreHistoryDataSource
 import com.raihan.anicata.data.datasource.hoshina.HoshinaGeminiDataSource
+import com.raihan.anicata.data.datasource.hoshina.HoshinaHistoryDataSource
 import com.raihan.anicata.data.datasource.hoshina.HoshinaTenraiToolExecutor
 import com.raihan.anicata.data.datasource.local.RecentlyViewedDataSource
 import com.raihan.anicata.data.datasource.local.RecentlyViewedDataSourceImpl
@@ -174,11 +176,18 @@ object AppModules {
             single<BookmarkMangaDataSource> { BookmarkMangaDataSourceImpl(get()) }
             single<FavoriteMangaDataSource> { FavoriteMangaDataSourceImpl(get()) }
             single<RecentlyViewedDataSource> { RecentlyViewedDataSourceImpl(get()) }
+            single<HoshinaHistoryDataSource> {
+                HoshinaFirestoreHistoryDataSource(
+                    auth = get(),
+                    firestore = get()
+                )
+            }
             single { HoshinaTenraiToolExecutor(get()) }
             single<HoshinaDataSource> {
                 HoshinaGeminiDataSource(
                     geminiApiService = get(),
                     toolExecutor = get(),
+                    historyDataSource = get(),
                     gson = get()
                 )
             }

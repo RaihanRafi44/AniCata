@@ -20,7 +20,7 @@ import java.util.UUID
 
 data class ChatbotUiState(
     val userId: String = "guest",
-    val currentSessionId: String = generateSessionId(),
+    val currentSessionId: String? = null,
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
     val isSending: Boolean = false,
@@ -31,10 +31,6 @@ data class ChatbotUiState(
     val errorMessage: String? = null,
     val lastFailedPrompt: String? = null
 )
-
-private fun generateSessionId(): String {
-    return "session_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-}
 
 class ChatbotViewModel(
     private val hoshinaRepository: HoshinaRepository,
@@ -157,7 +153,7 @@ class ChatbotViewModel(
                         val preloadedById = reply.recommendedAnimes.associateBy { it.id }
                         val initialPreviews = reply.recommendedAnimeIds
                             .distinct()
-                            .take(10)
+                            .take(15)
                             .mapNotNull { id -> preloadedById[id] ?: animePreviewCache[id] }
                         val modelMessage = ChatMessage(
                             id = modelMessageId,
@@ -177,7 +173,7 @@ class ChatbotViewModel(
                         loadSessions()
                         val missingIds = reply.recommendedAnimeIds
                             .distinct()
-                            .take(10)
+                            .take(15)
                             .filterNot { id -> initialPreviews.any { it.id == id } }
                         if (missingIds.isNotEmpty()) {
                             enrichRecommendedAnimes(modelMessageId, missingIds)
@@ -186,6 +182,7 @@ class ChatbotViewModel(
                     is ResultWrapper.Error -> {
                         val errorText = result.exception?.message
                             ?: "Gagal mendapatkan balasan dari Hoshina."
+                        val createdSessionId = result.payload?.sessionId?.takeIf { it.isNotBlank() }
                         val errorBubble = ChatMessage(
                             id = "err_${UUID.randomUUID()}",
                             role = ChatRole.MODEL,
@@ -194,11 +191,15 @@ class ChatbotViewModel(
                         )
                         _uiState.update { state ->
                             state.copy(
+                                currentSessionId = createdSessionId ?: state.currentSessionId,
                                 messages = state.messages + errorBubble,
                                 isSending = false,
                                 errorMessage = errorText,
                                 lastFailedPrompt = prompt
                             )
+                        }
+                        if (createdSessionId != null) {
+                            loadSessions()
                         }
                     }
                     else -> Unit
@@ -220,7 +221,7 @@ class ChatbotViewModel(
     fun startNewChat() {
         _uiState.update {
             it.copy(
-                currentSessionId = generateSessionId(),
+                currentSessionId = null,
                 messages = emptyList(),
                 errorMessage = null,
                 lastFailedPrompt = null,
@@ -310,7 +311,7 @@ class ChatbotViewModel(
 
     private fun enrichRecommendedAnimes(messageId: String, animeIds: List<Int>) {
         viewModelScope.launch {
-            val limitedIds = animeIds.distinct().take(10)
+            val limitedIds = animeIds.distinct().take(15)
             for ((index, animeId) in limitedIds.withIndex()) {
                 val cached = animePreviewCache[animeId]
                 if (cached != null) {

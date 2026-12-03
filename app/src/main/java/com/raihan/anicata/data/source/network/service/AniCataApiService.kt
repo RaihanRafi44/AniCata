@@ -141,7 +141,8 @@ interface AniCataApiService {
         @Query("limit") limit: Int = 5,
         @Query("sfw") sfw: Boolean = true,
         @Query("order_by") orderBy: String? = null,
-        @Query("sort") sort: String? = null
+        @Query("sort") sort: String? = null,
+        @Query("page") page: Int? = null
     ): SearchAnimeResponse
 
     @GET("seasons/now")
@@ -164,7 +165,8 @@ interface AniCataApiService {
         @Query("limit") limit: Int = 5,
         @Query("sfw") sfw: Boolean = true,
         @Query("order_by") orderBy: String? = null,
-        @Query("sort") sort: String? = null
+        @Query("sort") sort: String? = null,
+        @Query("page") page: Int? = null
     ): SearchMangaResponse
 
     @GET("top/manga")

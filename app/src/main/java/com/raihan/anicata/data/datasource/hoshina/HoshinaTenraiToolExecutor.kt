@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.raihan.anicata.data.model.hoshina.RecommendedAnimePreview
 import com.raihan.anicata.data.source.network.service.AniCataApiService
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 
 internal data class FetchedAnimeRef(
@@ -45,11 +46,12 @@ class HoshinaTenraiToolExecutor(
             add(
                 functionDeclaration(
                     name = "search_anime",
-                    description = "Mencari anime di katalog Tenrai API berdasarkan judul atau genre. Gunakan alat ini saat user menanyakan judul, sinopsis, atau rekomendasi anime berdasarkan genre.",
+                    description = "Mencari anime di katalog Tenrai API berdasarkan judul spesifik atau genre/tema. Gunakan 'query' HANYA untuk judul anime (jangan isi deskripsi/kalimat), atau gunakan 'genre' untuk pencarian kategori.",
                     properties = mapOf(
-                        "query" to propertySchema("STRING", "Kata kunci judul anime (kosongkan jika hanya mencari berdasarkan genre)."),
-                        "genre" to propertySchema("STRING", "Genre anime dalam bahasa Inggris, misalnya 'Action', 'Fantasy', 'Romance'."),
-                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 15, default 5).")
+                        "query" to propertySchema("STRING", "Judul anime spesifik saja (misal 'Solo Leveling', '86', 'Frieren'). Kosongkan jika mencari berdasarkan genre."),
+                        "genre" to propertySchema("STRING", "Genre atau tema anime dalam bahasa Inggris, misalnya 'Action', 'Fantasy', 'Military', 'Isekai', 'Romance'."),
+                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 25, default 10). Set minimal sama dengan jumlah rekomendasi yang diminta user."),
+                        "page" to propertySchema("INTEGER", "Halaman hasil (default 1, gunakan 2 atau lebih jika user meminta rekomendasi lain yang belum disebut).")
                     )
                 )
             )
@@ -58,7 +60,7 @@ class HoshinaTenraiToolExecutor(
                     name = "get_seasonal_anime",
                     description = "Mengambil daftar anime yang sedang tayang musim ini (current season) dari katalog Tenrai API.",
                     properties = mapOf(
-                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 15, default 5).")
+                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 25, default 10).")
                     )
                 )
             )
@@ -67,7 +69,7 @@ class HoshinaTenraiToolExecutor(
                     name = "get_top_anime",
                     description = "Mengambil daftar anime dengan rating atau popularitas tertinggi dari Tenrai API.",
                     properties = mapOf(
-                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 15, default 5)."),
+                        "limit" to propertySchema("INTEGER", "Jumlah maksimal anime yang dikembalikan (1 sampai 25, default 10)."),
                         "filter_by" to propertySchema("STRING", "Filter opsional ('airing', 'upcoming', 'bypopularity', 'favorite').")
                     )
                 )
@@ -75,11 +77,12 @@ class HoshinaTenraiToolExecutor(
             add(
                 functionDeclaration(
                     name = "search_manga",
-                    description = "Mencari manga di katalog Tenrai API berdasarkan judul atau genre. Gunakan fungsi ini saat user menanyakan judul atau rekomendasi manga.",
+                    description = "Mencari manga di katalog Tenrai API berdasarkan judul spesifik atau genre/tema.",
                     properties = mapOf(
-                        "query" to propertySchema("STRING", "Kata kunci judul manga (kosongkan jika hanya mencari berdasarkan genre)."),
-                        "genre" to propertySchema("STRING", "Genre manga dalam bahasa Inggris, misalnya 'Action', 'Fantasy', 'Romance'."),
-                        "limit" to propertySchema("INTEGER", "Jumlah maksimal manga yang dikembalikan (1 sampai 15, default 5).")
+                        "query" to propertySchema("STRING", "Judul manga spesifik saja. Kosongkan jika hanya mencari berdasarkan genre."),
+                        "genre" to propertySchema("STRING", "Genre atau tema manga dalam bahasa Inggris, misalnya 'Action', 'Fantasy', 'Military', 'Romance'."),
+                        "limit" to propertySchema("INTEGER", "Jumlah maksimal manga yang dikembalikan (1 sampai 25, default 10)."),
+                        "page" to propertySchema("INTEGER", "Halaman hasil (default 1).")
                     )
                 )
             )
@@ -88,7 +91,7 @@ class HoshinaTenraiToolExecutor(
                     name = "get_top_manga",
                     description = "Mengambil daftar manga dengan rating atau popularitas tertinggi dari Tenrai API.",
                     properties = mapOf(
-                        "limit" to propertySchema("INTEGER", "Jumlah maksimal manga yang dikembalikan (1 sampai 15, default 5)."),
+                        "limit" to propertySchema("INTEGER", "Jumlah maksimal manga yang dikembalikan (1 sampai 25, default 10)."),
                         "filter_by" to propertySchema("STRING", "Filter opsional ('publishing', 'upcoming', 'bypopularity', 'favorite').")
                     )
                 )
@@ -98,31 +101,35 @@ class HoshinaTenraiToolExecutor(
 
     internal suspend fun execute(name: String, args: JsonObject?): ToolExecutionResult {
         return try {
-            when (name) {
-                "search_anime" -> executeSearchAnime(
-                    query = args.optString("query"),
-                    genre = args.optString("genre"),
-                    limit = args.optInt("limit")
-                )
-                "get_seasonal_anime" -> executeGetSeasonalAnime(
-                    limit = args.optInt("limit")
-                )
-                "get_top_anime" -> executeGetTopAnime(
-                    limit = args.optInt("limit"),
-                    filterBy = args.optString("filter_by")
-                )
-                "search_manga" -> executeSearchManga(
-                    query = args.optString("query"),
-                    genre = args.optString("genre"),
-                    limit = args.optInt("limit")
-                )
-                "get_top_manga" -> executeGetTopManga(
-                    limit = args.optInt("limit"),
-                    filterBy = args.optString("filter_by")
-                )
-                else -> ToolExecutionResult(
-                    responsePayload = errorJson("Fungsi '$name' tidak dikenal.")
-                )
+            withTimeout(TOOL_TIMEOUT_MS) {
+                when (name) {
+                    "search_anime" -> executeSearchAnime(
+                        query = args.optString("query"),
+                        genre = args.optString("genre"),
+                        limit = args.optInt("limit"),
+                        page = args.optInt("page")
+                    )
+                    "get_seasonal_anime" -> executeGetSeasonalAnime(
+                        limit = args.optInt("limit")
+                    )
+                    "get_top_anime" -> executeGetTopAnime(
+                        limit = args.optInt("limit"),
+                        filterBy = args.optString("filter_by")
+                    )
+                    "search_manga" -> executeSearchManga(
+                        query = args.optString("query"),
+                        genre = args.optString("genre"),
+                        limit = args.optInt("limit"),
+                        page = args.optInt("page")
+                    )
+                    "get_top_manga" -> executeGetTopManga(
+                        limit = args.optInt("limit"),
+                        filterBy = args.optString("filter_by")
+                    )
+                    else -> ToolExecutionResult(
+                        responsePayload = errorJson("Fungsi '$name' tidak dikenal.")
+                    )
+                }
             }
         } catch (exc: Exception) {
             ToolExecutionResult(
@@ -131,8 +138,14 @@ class HoshinaTenraiToolExecutor(
         }
     }
 
-    private suspend fun executeSearchAnime(query: String, genre: String, limit: Int?): ToolExecutionResult {
+    private suspend fun executeSearchAnime(
+        query: String,
+        genre: String,
+        limit: Int?,
+        page: Int?
+    ): ToolExecutionResult {
         val clampedLimit = clampLimit(limit)
+        val clampedPage = page?.coerceAtLeast(1)
         val cleanQuery = query.trim()
         val genreIds = resolveGenreIds(genre, mediaType = "anime")
 
@@ -148,7 +161,8 @@ class HoshinaTenraiToolExecutor(
             limit = clampedLimit,
             sfw = true,
             orderBy = if (cleanQuery.isEmpty()) "score" else null,
-            sort = if (cleanQuery.isEmpty()) "desc" else null
+            sort = if (cleanQuery.isEmpty()) "desc" else null,
+            page = clampedPage
         )
 
         val items = response.data.orEmpty().map { item ->
@@ -219,8 +233,14 @@ class HoshinaTenraiToolExecutor(
         return formatListResult(items, mediaType = "anime")
     }
 
-    private suspend fun executeSearchManga(query: String, genre: String, limit: Int?): ToolExecutionResult {
+    private suspend fun executeSearchManga(
+        query: String,
+        genre: String,
+        limit: Int?,
+        page: Int?
+    ): ToolExecutionResult {
         val clampedLimit = clampLimit(limit)
+        val clampedPage = page?.coerceAtLeast(1)
         val cleanQuery = query.trim()
         val genreIds = resolveGenreIds(genre, mediaType = "manga")
 
@@ -236,7 +256,8 @@ class HoshinaTenraiToolExecutor(
             limit = clampedLimit,
             sfw = true,
             orderBy = if (cleanQuery.isEmpty()) "score" else null,
-            sort = if (cleanQuery.isEmpty()) "desc" else null
+            sort = if (cleanQuery.isEmpty()) "desc" else null,
+            page = clampedPage
         )
 
         val items = response.data.orEmpty().map { item ->
@@ -455,9 +476,10 @@ class HoshinaTenraiToolExecutor(
     }
 
     companion object {
-        private const val DEFAULT_LIMIT = 5
-        private const val MAX_LIMIT = 15
+        private const val DEFAULT_LIMIT = 10
+        private const val MAX_LIMIT = 25
         private const val MAX_SYNOPSIS_LENGTH = 350
+        private const val TOOL_TIMEOUT_MS = 12_000L
 
         private val ALLOWED_ANIME_FILTERS = setOf("airing", "upcoming", "bypopularity", "favorite")
         private val ALLOWED_MANGA_FILTERS = setOf("publishing", "upcoming", "bypopularity", "favorite")
@@ -469,30 +491,45 @@ class HoshinaTenraiToolExecutor(
             "award winning" to 46,
             "boys love" to 28,
             "comedy" to 4,
+            "demons" to 6,
+            "detective" to 39,
             "drama" to 8,
             "fantasy" to 10,
             "girls love" to 26,
+            "gore" to 58,
             "gourmet" to 47,
+            "harem" to 35,
+            "historical" to 13,
             "horror" to 14,
+            "isekai" to 62,
+            "josei" to 43,
+            "magic" to 16,
+            "martial arts" to 17,
+            "mecha" to 18,
+            "military" to 38,
+            "music" to 19,
             "mystery" to 7,
+            "parody" to 20,
+            "police" to 39,
+            "psychological" to 40,
+            "reincarnation" to 72,
             "romance" to 22,
+            "samurai" to 21,
+            "school" to 23,
             "sci-fi" to 24,
             "scifi" to 24,
+            "seinen" to 42,
+            "shoujo" to 25,
+            "shounen" to 27,
             "slice of life" to 36,
+            "space" to 29,
             "sports" to 30,
             "supernatural" to 37,
+            "survival" to 76,
             "suspense" to 41,
             "thriller" to 41,
-            "isekai" to 62,
-            "mecha" to 18,
-            "music" to 19,
-            "psychological" to 40,
-            "historical" to 13,
-            "school" to 23,
-            "seinen" to 42,
-            "shounen" to 27,
-            "shoujo" to 25,
-            "josei" to 43
+            "time travel" to 78,
+            "vampire" to 32
         )
     }
 }

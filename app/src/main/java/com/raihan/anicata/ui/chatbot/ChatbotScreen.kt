@@ -1,6 +1,5 @@
 package com.raihan.anicata.ui.chatbot
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,7 +37,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -222,40 +220,6 @@ fun ChatbotContent(
             )
         }
 
-        AnimatedVisibility(visible = uiState.isBackendOnline == false) {
-            Surface(
-                color = Color(0xFFFFF8E1),
-                border = BorderStroke(1.dp, Color(0xFFFFE082)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "API key Gemini belum dikonfigurasi. Isi GEMINI_API_KEY di secrets.properties.",
-                        fontSize = 12.sp,
-                        color = Color(0xFF795548),
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = onRefreshStatusClick,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                    ) {
-                        Text(
-                            text = "Cek Lagi",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TealPrimary
-                        )
-                    }
-                }
-            }
-        }
-
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -270,7 +234,7 @@ fun ChatbotContent(
                     ) {
                         CircularProgressIndicator(color = TealPrimary)
                         Text(
-                            text = "Memuat percakapan...",
+                            text = "Loading conversation...",
                             fontSize = 13.sp,
                             color = Color.Gray
                         )

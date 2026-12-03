@@ -187,7 +187,7 @@ private fun RecommendedAnimeSection(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(
-                items = recommendedIds.take(10),
+                items = recommendedIds.take(15),
                 key = { it }
             ) { animeId ->
                 val preview = previewById[animeId]
